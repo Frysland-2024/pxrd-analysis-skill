@@ -121,3 +121,56 @@ with TemporaryDirectory() as scratch:
 ~~~
 
 On timeout report it separately. A native gate still does not validate the model: verify nonempty current-run files, finite metrics, physical phase parameters and the profile difference curve. A missing data file has returned exit 0 in practice. Native markers/parser are tied to the stated engine; verify them rather than assuming they carry across releases.
+
+## 5. pymatgen: from a trusted CIF to a checked reflection table
+
+**Scope.** The structure-to-stick and HKL workflow has run in local comparisons and simulation checks. The signatures and wavelength aliases below were checked against the installed pymatgen 2026.5.4 source; this edited example was not replayed. See the official [CIF parser](https://pymatgen.org/pymatgen.io.html#pymatgen.io.cif.CifParser) and [XRD calculator](https://pymatgen.org/pymatgen.analysis.diffraction.html#pymatgen.analysis.diffraction.xrd.XRDCalculator) documentation. Use a known local installation (Python 3.10+ syntax) and a bounded, trusted CIF.
+
+~~~python
+from math import isclose, isfinite, radians, sin
+from pymatgen.io.cif import CifParser
+from pymatgen.analysis.diffraction.xrd import XRDCalculator
+
+def reflection_rows(cif_path, wavelength_A, scan_range_deg, index=None):
+    """Return ideal (2theta_deg, Irel, d_A, families) rows, not a profile."""
+    if not isfinite(wavelength_A) or wavelength_A <= 0:
+        raise ValueError("Supply a confirmed or explicitly assumed wavelength in Å")
+    lo, hi = scan_range_deg
+    if not 0 < lo < hi < 180:
+        raise ValueError("Expected an increasing 2theta interval in degrees")
+    parser = CifParser(cif_path)
+    structures = parser.parse_structures(
+        primitive=False, check_occu=True, on_error="raise"
+    )
+    if parser.warnings:
+        raise ValueError(f"Review CIF parser warnings before proceeding: {parser.warnings}")
+    if index is None and len(structures) == 1:
+        index = 0
+    if index is None or not 0 <= index < len(structures):
+        raise ValueError("Inspect the CIF blocks and select the intended structure")
+    calc = XRDCalculator(wavelength=wavelength_A, symprec=0)
+    pattern = calc.get_pattern(structures[index], scaled=True, two_theta_range=(lo, hi))
+    rows = list(zip(pattern.x, pattern.y, pattern.d_hkls, pattern.hkls, strict=True))
+    if not rows:
+        raise ValueError("No retained reflections in the requested range")
+    for angle, intensity, d_A, families in rows:
+        if not families or not isfinite(intensity) or not isclose(
+            2 * d_A * sin(radians(angle / 2)), wavelength_A, rel_tol=1e-5
+        ):
+            raise ValueError("Check wavelength, angle units and reflection grouping")
+    return rows
+~~~
+
+**Inspect before standardizing.** Preserve the source CIF and record the selected block, parser messages, composition, occupancies, cell and space-group setting. A readable file can still contain rounded coordinates, suspect occupancies or the wrong polymorph. Do not suppress occupancy checks or silently substitute a prototype to make it parse. Where a conventional setting is needed, use `SpacegroupAnalyzer(structure, symprec=...).get_conventional_standard_structure()` on a copy. Record tolerances and compare composition per formula unit, volume per formula unit, and corresponding d spacings. Conventional and primitive cells have different volumes and index labels. Keep the original as the default when weak distortions matter; if changing tolerance merges a split or changes symmetry, report that sensitivity rather than treating the standardized cell as truth. Each stick can contain several HKL families: keep multiplicities and the whole family list, and retain four-index notation if returned. Do not assign the first family as a unique measured reflection. Bragg consistency checks units and calculation, not sample identity.
+
+**Radiation and scale.** `CuKa` is a *single effective wavelength*, not an explicit Kα doublet. Use the measured radiation (or label an assumption); do not add Kα2 to monochromated or stripped data. For a justified doublet, use measured or documented component wavelengths/weights and render each line on the same grid. If generating separate stick runs, use `scaled=False` for both, weight and sum them before applying a common normalization. This avoids independently setting each component's strongest line to 100; it does not make raw output absolute counts or remove the calculator's weak-stick cutoff. For example, Cu Kα1/α2 are 1.54056/1.54439 Å in the inspected installation, not universal instrument settings. Do not confuse relative peak heights, profile areas, and phase mass fractions.
+
+**Add profile effects separately.** Keep ideal sticks independent of rendering. If stick intensity is used as area, use area-normalized Gaussian, Voigt or pseudo-Voigt kernels; sample sufficiently finely and include off-window tails before cropping. Use a constant FWHM only as a simple display or sensitivity check. An angle-dependent width (e.g. Caglioti), size and strain require a documented convention, consistent degrees/radians and length units, and calibration for quantitative use. Do not add size/strain again on top of a width that already includes them. Model a calibrated zero shift as a shared angular offset; for structural perturbations, preserve intended lattice symmetry and recompute structure factors if claiming a structure change. Moving d spacings while keeping intensities fixed is only a geometric stress test. Texture alters reflection intensities; indiscriminate per-peak jitter is not a texture model. Background and count/readout noise belong to the measurement model, not the stick generator. Record rendering, crop, background and normalization order; a normalized trace has no direct counting-statistics interpretation.
+
+**Compare and qualify.** Use the same radiation, angular support and sampling for alternatives, retain original measured counts and compare diagnostic, unmatched and overlapping lines before optimizing intensity agreement. Compare positions with an explicit tolerance tied to calibration and resolution. A weak line that disappears under convolution is not a verified extinction; a shoulder is not proof of a second phase. Historical controlled comparisons found broader profiles could suppress weak or split features even when strong-line positions stayed matched. Half-prominence width of an unresolved feature describes its envelope, not intrinsic instrumental FWHM. Use same-structure, one-factor changes to understand a mismatch before adding fit parameters.
+
+| Evidence | What to claim |
+| --- | --- |
+| Demonstrated | Ideal stick/HKL generation and independent Bragg checks for tested references; numerical checks for line-area handling and reflection-aware texture. |
+| Limited | Parser/standardization logic is version- and CIF-dependent. Profile, texture, shift, baseline and noise components are useful for controlled sensitivity checks; matching numerical trends is not calibration to an instrument. The doublet recipe is an integration recommendation, not verified instrument parity. |
+| Not validated | Default profile parameters that transfer across instruments; inferring unique phases, phase fractions, crystallite size or microstrain from a generic overlay. |
