@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy scipy matplotlib pymatgen pytest
+
+      - name: Verify SKILL.md frontmatter and relative links
+        run: |
+          python - << 'EOF'
+          from pathlib import Path
+          import re
+
+          skill_md = Path("SKILL.md").read_text(encoding="utf-8")
+          m = re.match(r"^---\r?\n(.*?)\r?\n---", skill_md, re.S)
+          assert m, "SKILL.md missing YAML frontmatter"
+          fm = m.group(1)
+          assert "name: pxrd-analysis-skill" in fm, "SKILL.md name must match folder name"
+          assert "description:" in fm, "SKILL.md missing description"
+          lines = skill_md.splitlines()
+          assert len(lines) <= 500, f"SKILL.md has {len(lines)} lines (> 500 recommended limit)"
+
+          for rel in re.findall(r"\[[^\]]+\]\(([^)#]+)", skill_md):
+              if rel.startswith("http"):
+                  continue
+              assert Path(rel).exists(), f"Broken relative link in SKILL.md: {rel}"
+          print(f"SKILL.md validated ({len(lines)} lines).")
+          EOF
+
+      - name: Verify synthetic examples regenerate cleanly
+        run: python examples/generate_examples.py
+
+      - name: Run unit and pymatgen integration tests
+        run: pytest -v -m "not external"

@@ -1,176 +1,119 @@
-# PXRD execution recipes
+# PXRD Execution Reference
 
-Redacted extracts of workflows that actually ran; placeholders and shortened examples below were not replayed. They are not a package, installer, or universal input generator. Use authorized local working copies and trusted inputs. Effectiveness against an unguided agent and cross-version compatibility are deferred to future use.
+Load this reference when invoking the bundled CLI scripts or integrating directly with local GSAS-II, FullProf, TREOR90, or pymatgen installations. For legacy Windows GUI procedures (Chekcell, PowderCell), see [GUI workflows](gui_workflows.md).
 
-## 1. GSAS-II native cell indexing
+## 1. Environment Check
 
-The inspected indexing interface is GSAS-II snapshot `5849-1-g46b3d7b` on Windows (Python 3.13 build). Use the interpreter paired with the installation and make its package and native libraries available to that process. Inputs below: a sorted, reviewed list `picked` of (2θ in degrees, intensity), measured `wavelength_A` in Å, and a fresh peak table for each call. Do not use angle-domain conversion for TOF. For calibrated d data populate d-observed directly according to the installed interface.
+```bash
+python scripts/check_environment.py
+```
 
-~~~python
-from math import radians, sin
-from GSASII import GSASIIindex as index
+Environment variable overrides (take precedence over `PATH` and common install locations):
+- `PXRD_GSAS2_PYTHON` — path to GSAS-II's paired Python executable (e.g., `E:\GSASII\python.exe`).
+- `PXRD_FULLPROF_EXE` — path to `fp2k` / `fp2k.exe`.
+- `PXRD_TREOR90_EXE` — path to `treor90` / `treor90.exe`.
+- `PXRD_CHEKCELL_EXE` — path to `chekcell.exe`.
+- `PXRD_POWDERCELL_EXE` — path to `PCW.EXE`.
 
-# Row: position, intensity, use, indexed, h, k, l, d_obs, d_calc.
-peaks = [
-    [t, intensity, True, False, 0, 0, 0,
-     wavelength_A / (2 * sin(radians(t / 2))), 0.0]
-    for t, intensity in picked
-]
-controls = [0, 0, 4, 25]  # historical run settings, not universal defaults
-ok, dmin, cells = index.DoIndexPeaks(
-    peaks, controls, [True] * 18, None, timeout=2, return_Nc=True
-)
-~~~
+On Windows, `scripts/pxrd_common.py` automatically prepends GSAS-II's `Library\bin` directory to the **child process** `PATH` so GSAS-II's native binaries load cleanly without modifying the system `PATH`.
 
-This build uses `controls[1:3]` for zero and maximum calculated/observed line ratio, and `controls[3]` to start its volume search. The 18 flags are in the installed module's Bravais order; do not reuse the mask blindly across versions. With `return_Nc=True`, a candidate row reads `M20, X20, Bravais index, a, b, c, alpha, beta, gamma, V, two GUI flags, Nc`. A false result or empty list is not a cell; a nonempty list is not confirmation. `timeout` is checked inside the search, not a whole-process deadline. Rank physically plausible cells using observed matches and extra calculated lines, not M20 alone.
+## 2. CIF Inspection and Forward Simulation (`scripts/simulate_pattern.py`)
 
-## 2. GSAS-II project and Le Bail bootstrap
+Ideal Bragg reflection table with independent Bragg's law verification (`2 d sin(theta) = lambda`):
 
-The archived Windows runs used the matched GSAS-II Python 3.13 / NumPy 2.2 binary family; the archive does not pin a source revision for these runs. The field names below are therefore version-sensitive. The input is trusted Topas-style XYE (2θ, intensity, sigma) with a compatible `.instprm` and one or more trusted CIFs. Provisional sigma or instrument parameters make the fit exploratory. Start from a new file in an isolated work directory.
+```bash
+python scripts/simulate_pattern.py examples/structures/si_diamond.cif \
+  --wavelength CuKa1 --two-theta-min 20 --two-theta-max 90 \
+  --mode ideal --out-table si_reflections.csv --out-json si_ideal.json
+```
 
-~~~python
-from GSASII import GSASIIscriptable as G2sc
+Exploratory uncalibrated profile (explicit Kα₁/Kα₂ doublet via `scaled=False` weighting, pseudo-Voigt broadening, optional Caglioti `--caglioti U V W`, Scherrer `--crystallite-size-nm`, microstrain `--microstrain`, reflection-aware March-Dollase `--preferred-hkl H K L --march-r R`, zero shift, background, noise, and overlay plot):
 
-project = G2sc.G2Project(newgpx="working.gpx")
-hist = project.add_powder_histogram(
-    str(xye), str(instprm), fmthint="Topas xye"
-)
-phases = []
-for cif in cifs:  # one CIF for single phase; multiple for a justified mixture
-    phase = project.add_phase(str(cif), histograms=[hist])
-    phase.set_refinements({"LeBail": False, "Cell": False})
-    phases.append(phase)
-project.save()
-project.refine()  # fixed-cell initial calculation before enabling Le Bail
+```bash
+python scripts/simulate_pattern.py examples/structures/si_diamond.cif \
+  --wavelength CuKa1 --mode exploratory --doublet cu \
+  --fwhm 0.14 --eta 0.35 --zero-shift 0.03 \
+  --experimental examples/data/synthetic_si_cuka1.xy \
+  --out-xy si_exploratory.xy --out-plot si_overlay.png
+```
 
-# Proceed only after the calculated profile and each phase's RefList are populated.
-for phase in phases:
-    phase.set_refinements({"LeBail": True})
-project.save()
-project.refine()  # first Le Bail pass: keep cell and instrument flags fixed
+Key guardrails:
+- `CifParser.parse_structures(primitive=False, check_occu=True, on_error="raise")` is used by default; any parser warning halts execution unless explicitly reviewed and passed `--allow-cif-warnings`.
+- Keep overlapping HKL families together (`overlapping_families: true`); do not assign only the first HKL to a merged reflection.
 
-check = G2sc.G2Project(gpxfile="working.gpx")
-h = check.histograms()[0]
-x, observed, calculated = (h.getdata(k) for k in ("x", "yobs", "ycalc"))
-~~~
+## 3. Experimental Pattern Reading and Peak Analysis (`scripts/analyze_peaks.py`)
 
-Inspect the native status and compare against the last accepted state before using this GPX for the next stage. The proven bootstrap populated the reflection lists before enabling intensity extraction. Merely saving and reopening does not prove convergence. GPX is only for trusted local inputs.
+```bash
+python scripts/analyze_peaks.py examples/data/synthetic_tio2_rutile_cuka1.xy \
+  --x-unit 2theta --wavelength CuKa1 \
+  --min-distance-deg 0.20 --min-prominence-rel 0.01 \
+  --ka-doublet-check cu \
+  --out-json peaks.json --out-csv peaks.csv --out-prn peaks.prn --out-plot peaks.png
+```
 
-## 3. GSAS-II bounded Le Bail stage
+- Supports `.xy`, `.x_y`, `.xye`, `.dat`, `.csv`, `.txt`, `.prn` (read-only; source files are never modified).
+- Supports `--x-unit` in `2theta`, `d`, `q_inv_a`, `q_inv_nm` (converting `d` or `Q` requires `--wavelength`).
+- Optional `--smooth-window` applies Savitzky-Golay smoothing **only** as a peak-finding aid; parabolic sub-step positions and reported peak heights always reference raw counts.
+- Outputs explicit flags: `weak_peak`, `broad_or_overlapping_envelope`, `close_neighbor_or_shoulder`, and `possible_ka2_duplicate`.
 
-Start from an accepted **already initialized Le Bail GPX** with a single linked histogram and the instrument/background keys used below. This is the one-parameter-class width step distilled from runs that copied the accepted file before each stage. Select a suitable parameter for the actual instrument model. Do not transpose these slots to another profile type or enable all phase/cell/profile terms at once.
+## 4. Blind Unit-Cell Indexing (`scripts/index_cell.py`)
 
-~~~python
-from shutil import copy2
+```bash
+python scripts/index_cell.py peaks.json \
+  --wavelength CuKa1 --engine both \
+  --out-json indexing_blind.json
+```
 
-copy2("accepted.gpx", "trial.gpx")
-trial = G2sc.G2Project(gpxfile="trial.gpx")
-h = trial.histograms()[0]
-h.data["Background"][0][1] = False
-inst = h.data["Instrument Parameters"][0]
-for key in ("Zero", "U", "V", "W", "X", "Y", "Z"):
-    inst[key][2] = False
-for phase in trial.phases():
-    phase.set_refinements({"Cell": False})
-inst["W"][2] = True
-trial.save()
-trial.refine()
+Optional post-indexing check against a known reference (executed strictly **after** blind search finishes):
 
-checked = G2sc.G2Project(gpxfile="trial.gpx")
-rvals = checked.data["Covariance"]["data"]["Rvals"]
-native_ok = bool(rvals.get("converged", False)) and not rvals.get("Aborted", False)
-rwp = float(rvals["Rwp"])
-~~~
+```bash
+python scripts/index_cell.py peaks.json \
+  --wavelength CuKa1 --engine gsas2 \
+  --post-compare-cif examples/structures/tio2_rutile.cif
+```
 
-An absent covariance block or a false native gate is not acceptance. Keep the prior GPX unless convergence, physical bounds, comparable Rwp, correlations and diagnostic peaks all support the trial. If an additional background, zero or cell stage is justified, copy the last accepted state and freeze the other parameter classes again. The bounded width stage had a successful historical example; unconstrained cell stages did not reliably converge. No Le Bail intensity or scale is a phase fraction.
+Engine notes:
+- **GSAS-II (`GSASIIindex.DoIndexPeaks`)**: Searches all 18 Bravais lattices (`cF, cI, cP, hR, hP, tI, tP, oF, oI, oA, oB, oC, oP, mI, mA, mC, mP, aP`) with `return_Nc=True`. Candidates are ranked by plausibility flags, unindexed count (`X20`), predicted line count (`Nc`), and `M20`—never `M20` alone.
+- **TREOR90 (`treor90.exe`)**: Runs in d-spacing mode (`CHOICE=4,VOL=-<max_volume>,IQ=<min_merit>,END*`) inside a temporary working directory. Remember that TREOR90's `.cnd` 2θ column uses its internal default wavelength; always compare angles using the confirmed experimental wavelength.
+- Indexing requires enough distinct peaks (typically >= 10–15 reflections for reliable discrimination; very high-symmetry cells with only 6–7 reflections in the measured window are easily overfit by spurious subcells).
 
-## 4. FullProf console call and native termination gate
+## 5. Single-Phase and Mixture Screening (`scripts/screen_phases.py`)
 
-Validated engine: FullProf.2k 8.00 (Jan 2024), Windows April 2024 64-bit suite. `fp2k` below is the resolved local executable; `pcr` and `dat` are a trusted, compatible single-pattern pair with profile output enabled. This two-stem invocation applied to self-contained templates, not multi-pattern PCRs or jobs with unstaged companion files. It is not a sandbox for unknown PCRs or binaries.
+```bash
+python scripts/screen_phases.py examples/data/synthetic_tio2_mixture_rutile_anatase.xy \
+  --candidates examples/structures/tio2_rutile.cif examples/structures/tio2_anatase.cif examples/structures/si_diamond.cif \
+  --wavelength CuKa1 --two-theta-min 20 --two-theta-max 80 --tolerance-deg 0.12 \
+  --out-json screening.json
+```
 
-~~~python
-import re
-import shutil
-import subprocess
-from pathlib import Path
-from tempfile import TemporaryDirectory
+Reports for each single-phase candidate: matched peak count, coverage %, mean `|Δ2θ|`, diagnostic peaks unique to that candidate, unmatched observed peaks, and expected strong reflections (`>= 10%` relative intensity) missing from the pattern. Evaluates pairwise two-phase combinations when `>= 2` candidates are supplied and emits explicit ambiguity cautions when coverage is poor or candidates tie.
 
-with TemporaryDirectory() as scratch:
-    d = Path(scratch)
-    shutil.copyfile(pcr, d / "job.pcr")
-    shutil.copyfile(dat, d / "scan.dat")
-    proc = subprocess.run(
-        [str(fp2k), "job", "scan"], cwd=d, stdin=subprocess.DEVNULL,
-        capture_output=True, timeout=timeout_s,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    log = proc.stdout.decode("latin1").replace("\r", "")
-    stderr = proc.stderr.decode("latin1", errors="replace")
-    fatal = re.search(
-        r"(?im)^.*\b(?:error opening|fatal error|forrtl:\s*severe|singular matrix)\b",
-        log + "\n" + stderr,
-    )
-    cycles = re.findall(r"CYCLE:\s*(\d+)", log)
-    convergence = re.findall(r"Convergence reached.*?CYCLE No\.\s*(\d+)", log)
-    native_end = proc.returncode == 0 and "Normal end" in log and not fatal
-    final_cycle_converged = bool(native_end and cycles and convergence
-                                 and cycles[-1] == convergence[-1])
-    final_params = d / ("job.new" if (d / "job.new").is_file() else "job.pcr")
-    # Before leaving this scope, inspect current .sum/.out/.prf and final_params;
-    # retain only authorized outputs. No convergence marker means unconfirmed.
-~~~
+## 6. Staged Le Bail and Rietveld Fitting
 
-On timeout report it separately. A native gate still does not validate the model: verify nonempty current-run files, finite metrics, physical phase parameters and the profile difference curve. A missing data file has returned exit 0 in practice. Native markers/parser are tied to the stated engine; verify them rather than assuming they carry across releases.
+### GSAS-II (`scripts/run_gsas2_fit.py`)
 
-## 5. pymatgen: from a trusted CIF to a checked reflection table
+```bash
+python scripts/run_gsas2_fit.py examples/data/synthetic_si_cuka1.xy \
+  --cifs examples/structures/si_diamond.cif \
+  --wavelength CuKa1 --mode lebail \
+  --refine-cell --refine-zero --refine-profile \
+  --keep-dir work_si_lebail --out-json si_lebail.json --out-plot si_lebail.png
+```
 
-**Scope.** The structure-to-stick and HKL workflow has run in local comparisons and simulation checks. The signatures and wavelength aliases below were checked against the installed pymatgen 2026.5.4 source; this edited example was not replayed. See the official [CIF parser](https://pymatgen.org/pymatgen.io.html#pymatgen.io.cif.CifParser) and [XRD calculator](https://pymatgen.org/pymatgen.analysis.diffraction.html#pymatgen.analysis.diffraction.xrd.XRDCalculator) documentation. Use a known local installation (Python 3.10+ syntax) and a bounded, trusted CIF.
+Staged protocol enforced by the script:
+1. Copies inputs into an isolated temp directory; converts 2-column `.xy` to Topas-style `.xye` (`sigma = sqrt(max(y, 1))` when absent).
+2. Stage 0 initializes the project and runs 1 background cycle to verify each phase's `RefList` is populated.
+3. Subsequent stages copy `accepted.gpx` to `trial.gpx` and release one parameter group at a time (Le Bail fixed-cell -> cell/zero -> bounded profile `W, X, Y`, keeping `U, V` fixed by default to avoid U–V correlation).
+4. Each stage checks `Rvals.Aborted`, physical bounds (lattice axes `> 1 A`, volume `> 5 A^3`, `|Zero| < 2 deg`), and residual degradation; failed stages are rolled back automatically.
+5. Supply a calibrated `--instprm` for quantitative Rietveld work.
 
-~~~python
-from math import isclose, isfinite, radians, sin
-from pymatgen.io.cif import CifParser
-from pymatgen.analysis.diffraction.xrd import XRDCalculator
+### FullProf (`scripts/run_fullprof.py`)
 
-def reflection_rows(cif_path, wavelength_A, scan_range_deg, index=None):
-    """Return ideal (2theta_deg, Irel, d_A, families) rows, not a profile."""
-    if not isfinite(wavelength_A) or wavelength_A <= 0:
-        raise ValueError("Supply a confirmed or explicitly assumed wavelength in Å")
-    lo, hi = scan_range_deg
-    if not 0 < lo < hi < 180:
-        raise ValueError("Expected an increasing 2theta interval in degrees")
-    parser = CifParser(cif_path)
-    structures = parser.parse_structures(
-        primitive=False, check_occu=True, on_error="raise"
-    )
-    if parser.warnings:
-        raise ValueError(f"Review CIF parser warnings before proceeding: {parser.warnings}")
-    if index is None and len(structures) == 1:
-        index = 0
-    if index is None or not 0 <= index < len(structures):
-        raise ValueError("Inspect the CIF blocks and select the intended structure")
-    calc = XRDCalculator(wavelength=wavelength_A, symprec=0)
-    pattern = calc.get_pattern(structures[index], scaled=True, two_theta_range=(lo, hi))
-    rows = list(zip(pattern.x, pattern.y, pattern.d_hkls, pattern.hkls, strict=True))
-    if not rows:
-        raise ValueError("No retained reflections in the requested range")
-    for angle, intensity, d_A, families in rows:
-        if not families or not isfinite(intensity) or not isclose(
-            2 * d_A * sin(radians(angle / 2)), wavelength_A, rel_tol=1e-5
-        ):
-            raise ValueError("Check wavelength, angle units and reflection grouping")
-    return rows
-~~~
+```bash
+python scripts/run_fullprof.py path/to/model.pcr path/to/scan.dat \
+  --out-json fp_result.json --out-plot fp_fit.png --keep-dir work_fp
+```
 
-**Inspect before standardizing.** Preserve the source CIF and record the selected block, parser messages, composition, occupancies, cell and space-group setting. A readable file can still contain rounded coordinates, suspect occupancies or the wrong polymorph. Do not suppress occupancy checks or silently substitute a prototype to make it parse. Where a conventional setting is needed, use `SpacegroupAnalyzer(structure, symprec=...).get_conventional_standard_structure()` on a copy. Record tolerances and compare composition per formula unit, volume per formula unit, and corresponding d spacings. Conventional and primitive cells have different volumes and index labels. Keep the original as the default when weak distortions matter; if changing tolerance merges a split or changes symmetry, report that sensitivity rather than treating the standardized cell as truth. Each stick can contain several HKL families: keep multiplicities and the whole family list, and retain four-index notation if returned. Do not assign the first family as a unique measured reflection. Bragg consistency checks units and calculation, not sample identity.
-
-**Radiation and scale.** `CuKa` is a *single effective wavelength*, not an explicit Kα doublet. Use the measured radiation (or label an assumption); do not add Kα2 to monochromated or stripped data. For a justified doublet, use measured or documented component wavelengths/weights and render each line on the same grid. If generating separate stick runs, use `scaled=False` for both, weight and sum them before applying a common normalization. This avoids independently setting each component's strongest line to 100; it does not make raw output absolute counts or remove the calculator's weak-stick cutoff. For example, Cu Kα1/α2 are 1.54056/1.54439 Å in the inspected installation, not universal instrument settings. Do not confuse relative peak heights, profile areas, and phase mass fractions.
-
-**Add profile effects separately.** Keep ideal sticks independent of rendering. If stick intensity is used as area, use area-normalized Gaussian, Voigt or pseudo-Voigt kernels; sample sufficiently finely and include off-window tails before cropping. Use a constant FWHM only as a simple display or sensitivity check. An angle-dependent width (e.g. Caglioti), size and strain require a documented convention, consistent degrees/radians and length units, and calibration for quantitative use. Do not add size/strain again on top of a width that already includes them. Model a calibrated zero shift as a shared angular offset; for structural perturbations, preserve intended lattice symmetry and recompute structure factors if claiming a structure change. Moving d spacings while keeping intensities fixed is only a geometric stress test. Texture alters reflection intensities; indiscriminate per-peak jitter is not a texture model. Background and count/readout noise belong to the measurement model, not the stick generator. Record rendering, crop, background and normalization order; a normalized trace has no direct counting-statistics interpretation.
-
-**Compare and qualify.** Use the same radiation, angular support and sampling for alternatives, retain original measured counts and compare diagnostic, unmatched and overlapping lines before optimizing intensity agreement. Compare positions with an explicit tolerance tied to calibration and resolution. A weak line that disappears under convolution is not a verified extinction; a shoulder is not proof of a second phase. Historical controlled comparisons found broader profiles could suppress weak or split features even when strong-line positions stayed matched. Half-prominence width of an unresolved feature describes its envelope, not intrinsic instrumental FWHM. Use same-structure, one-factor changes to understand a mismatch before adding fit parameters.
-
-| Evidence | What to claim |
-| --- | --- |
-| Demonstrated | Ideal stick/HKL generation and independent Bragg checks for tested references; numerical checks for line-area handling and reflection-aware texture. |
-| Limited | Parser/standardization logic is version- and CIF-dependent. Profile, texture, shift, baseline and noise components are useful for controlled sensitivity checks; matching numerical trends is not calibration to an instrument. The doublet recipe is an integration recommendation, not verified instrument parity. |
-| Not validated | Default profile parameters that transfer across instruments; inferring unique phases, phase fractions, crystallite size or microstrain from a generic overlay. |
+- Runs `fp2k` in an isolated temporary directory on working copies (`job.pcr`, `scan.dat`); rejects multi-pattern PCRs and external OS paths.
+- Enforces the native termination gate: exit code `0`, `Normal end` in stdout, no fatal/singular-matrix errors, final cycle convergence (`Convergence reached ... CYCLE No. N`), cross-checked dual R-factor scopes (`whole_pattern` and `bragg_points_only`, conventional and uncorrected) across `.sum`, stdout, and `.out`, consistent cell parameters between `.sum` and `.new`/`.pcr`, and a nonempty `.prf` profile file.
+- Does **not** auto-generate `.pcr` files from arbitrary CIFs; reuse a reviewed, compatible `.pcr`/`.dat` pair.
